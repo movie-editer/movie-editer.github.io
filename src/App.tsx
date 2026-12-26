@@ -46,7 +46,6 @@ export default function App() {
   const [pixelsPerSecond, setPixelsPerSecond] = useState(BASE_PPS);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [isFullscreenPreview, setIsFullscreenPreview] = useState(false);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [activeTab, setActiveTab] = useState<ToolTabId>('edit');
   const [viewportWidth, setViewportWidth] = useState(390);
@@ -54,7 +53,7 @@ export default function App() {
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const totalDuration = useMemo(() => Math.max(1, getProjectDuration(clips)), [clips]);
+  const totalDuration = useMemo(() => getProjectDuration(clips), [clips]);
   const rafRef = useRef<number | null>(null);
   const lastFrameMsRef = useRef(0);
 
@@ -323,90 +322,89 @@ export default function App() {
           }}
         />
 
-        {/* Center 9:16 Preview + Transport Bar + Precision Micro Controls */}
+        {/* Compact Playback Bar + Precision Micro Controls */}
         <VerticalPreview
           currentTime={currentTime}
           totalDuration={totalDuration}
           isPlaying={isPlaying}
-          isFullscreen={isFullscreenPreview}
+          hasClips={clips.length > 0}
           showMicroControls={showMicroControls}
-          tracks={tracks}
-          clips={clips}
+          onRewind={() => {
+            setIsPlaying(false);
+            setCurrentTime(0);
+          }}
           onTogglePlay={handleTogglePlay}
-          onToggleFullscreen={() => setIsFullscreenPreview((v) => !v)}
           onStepFrame={handleStepFrame}
           onSplit={handleSplit}
         />
 
-        {/* Lower Timeline Workspace */}
-        {!isFullscreenPreview && (
-          <section className="flex flex-col shrink-0 h-[44%] min-h-[275px] bg-[#0a0f1a]">
-            {/* Zoom Presets, Log Slider, LOD & Snap Toggle */}
-            <ZoomControlBar
-              pixelsPerSecond={pixelsPerSecond}
-              snapEnabled={snapEnabled}
-              onZoomChange={(pps) => handleZoomChange(pps, currentTime)}
-              onFitAll={handleFitAll}
-              onToggleSnap={() => {
-                setSnapEnabled((prev) => {
-                  const next = !prev;
-                  showToast(next ? 'スマートマグネット吸着 ON' : 'スマートマグネット吸着 OFF');
-                  return next;
-                });
-              }}
-            />
+        {/* Full-Height Timeline Workspace */}
+        <section className="flex flex-col flex-1 min-h-0 bg-[#0a0f1a]">
+          {/* Zoom Presets, Log Slider, LOD & Snap Toggle */}
+          <ZoomControlBar
+            pixelsPerSecond={pixelsPerSecond}
+            snapEnabled={snapEnabled}
+            onZoomChange={(pps) => handleZoomChange(pps, currentTime)}
+            onFitAll={handleFitAll}
+            onToggleSnap={() => {
+              setSnapEnabled((prev) => {
+                const next = !prev;
+                showToast(next ? 'スマートマグネット吸着 ON' : 'スマートマグネット吸着 OFF');
+                return next;
+              });
+            }}
+          />
 
-            {/* Auto-Appearing Minimap Overview Bar when zoomed in */}
-            {showMinimap && (
-              <TimelineMinimap
-                clips={clips}
-                markers={markers}
-                totalDuration={totalDuration}
-                currentTime={currentTime}
-                viewportWidth={viewportWidth}
-                pixelsPerSecond={pixelsPerSecond}
-                onSeek={(t) => {
-                  setIsPlaying(false);
-                  handleSeek(t);
-                }}
-              />
-            )}
-
-            {/* Center-Playhead Zoomable Multi-track Timeline */}
-            <MobileTimeline
-              tracks={tracks}
+          {/* Auto-Appearing Minimap Overview Bar when zoomed in */}
+          {showMinimap && totalDuration > 0 && (
+            <TimelineMinimap
               clips={clips}
               markers={markers}
               totalDuration={totalDuration}
               currentTime={currentTime}
+              viewportWidth={viewportWidth}
               pixelsPerSecond={pixelsPerSecond}
-              selectedClipId={selectedClipId}
-              snapEnabled={snapEnabled}
-              onSelectClip={setSelectedClipId}
               onSeek={(t) => {
                 setIsPlaying(false);
                 handleSeek(t);
               }}
-              onZoomChange={handleZoomChange}
-              onMoveClip={moveClip}
-              onTrimClip={trimClip}
-              onToggleMute={toggleMute}
-              onAddClipAtEnd={(type) => {
-                addClipAtEnd(type);
-                showToast('トラック末尾にクリップを追加しました');
-              }}
-              onImportAudioClick={() => fileInputRef.current?.click()}
-              onDropAudioFiles={(files) => void handleImportAudioFiles(files)}
-              onViewportWidthChange={setViewportWidth}
             />
+          )}
 
-            {/* Subtle LOD Status Strip */}
-            <div className="px-3 py-1 bg-[#080d17] border-t border-slate-800/70 flex items-center justify-between text-[10px] text-slate-400">
-              <span id="lod-status-label">目盛り: {lod.lodLabel}</span>
-              <span>音源/MP4をドロップまたは「音源追加」</span>
-            </div>
-          </section>
-        )}
+          {/* Center-Playhead Zoomable Multi-track Timeline */}
+          <MobileTimeline
+            tracks={tracks}
+            clips={clips}
+            markers={markers}
+            totalDuration={Math.max(30, totalDuration)}
+            currentTime={currentTime}
+            pixelsPerSecond={pixelsPerSecond}
+            selectedClipId={selectedClipId}
+            snapEnabled={snapEnabled}
+            onSelectClip={setSelectedClipId}
+            onSeek={(t) => {
+              setIsPlaying(false);
+              handleSeek(t);
+            }}
+            onZoomChange={handleZoomChange}
+            onMoveClip={moveClip}
+            onTrimClip={trimClip}
+            onToggleMute={toggleMute}
+            onAddClipAtEnd={(type) => {
+              addClipAtEnd(type);
+              showToast('トラック末尾にクリップを追加しました');
+            }}
+            onImportAudioClick={() => fileInputRef.current?.click()}
+            onDropAudioFiles={(files) => void handleImportAudioFiles(files)}
+            onViewportWidthChange={setViewportWidth}
+          />
+
+          {/* Subtle LOD Status Strip */}
+          <div className="px-3 py-1 bg-[#080d17] border-t border-slate-800/70 flex items-center justify-between text-[10px] text-slate-400">
+            <span id="lod-status-label">目盛り: {lod.lodLabel}</span>
+            <span>音源/MP4をドロップまたは「音源追加」</span>
+          </div>
+        </section>
 
         {/* Bottom Scrollable Icon Toolbar */}
         <BottomToolbar

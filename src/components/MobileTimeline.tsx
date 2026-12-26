@@ -586,7 +586,7 @@ export const MobileTimeline: React.FC<MobileTimelineProps> = ({
           {tracks.map((track) => {
             const laneClips = displayClips.filter((c) => c.trackId === track.id);
             const laneHeight =
-              track.type === 'video' ? 'h-14' : track.type === 'audio' ? 'h-11' : 'h-8';
+              track.type === 'audio' ? 'h-16' : track.type === 'video' ? 'h-14' : 'h-8';
             const laneEndPx =
               laneClips.reduce((m, c) => Math.max(m, c.startTime + c.duration), 0) * pixelsPerSecond;
 
@@ -724,7 +724,7 @@ export const MobileTimeline: React.FC<MobileTimelineProps> = ({
         className="absolute left-0 top-7 bottom-0 w-10 z-30 bg-gradient-to-r from-[#0a0f1a] via-[#0a0f1a]/90 to-transparent pt-2 space-y-2 flex flex-col items-center pointer-events-none"
       >
         {tracks.map((track) => {
-          const hClass = track.type === 'video' ? 'h-14' : track.type === 'audio' ? 'h-11' : 'h-8';
+          const hClass = track.type === 'audio' ? 'h-16' : track.type === 'video' ? 'h-14' : 'h-8';
           return (
             <div key={track.id} className={`${hClass} flex items-center justify-center`}>
               <button
