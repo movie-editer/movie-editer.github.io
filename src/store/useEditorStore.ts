@@ -32,6 +32,7 @@ type Action =
   | { type: 'SPLIT_AT_TIME'; time: number; selectedClipId: string | null }
   | { type: 'DELETE_CLIP'; clipId: string }
   | { type: 'ADD_CLIP_AT_END'; trackType: TrackType }
+  | { type: 'ADD_IMPORTED_AUDIO_CLIPS'; clips: TimelineClip[]; replaceSamples?: boolean }
   | { type: 'ADD_MARKER'; time: number }
   | { type: 'UNDO' }
   | { type: 'REDO' };
@@ -174,6 +175,17 @@ function editorReducer(state: HistoryState, action: Action): HistoryState {
       });
     }
 
+    case 'ADD_IMPORTED_AUDIO_CLIPS': {
+      if (action.clips.length === 0) return state;
+      const baseClips = action.replaceSamples
+        ? present.clips.filter((c) => !(c.type === 'audio' && !c.assetId))
+        : present.clips;
+      return pushHistory(state, {
+        ...present,
+        clips: [...baseClips, ...action.clips],
+      });
+    }
+
     case 'ADD_MARKER': {
       const t = Math.max(0, Number(action.time.toFixed(3)));
       return pushHistory(state, {
@@ -238,6 +250,11 @@ export function useEditorStore() {
     (trackType: TrackType) => dispatch({ type: 'ADD_CLIP_AT_END', trackType }),
     []
   );
+  const addImportedAudioClips = useCallback(
+    (clips: TimelineClip[], replaceSamples = false) =>
+      dispatch({ type: 'ADD_IMPORTED_AUDIO_CLIPS', clips, replaceSamples }),
+    []
+  );
   const addMarker = useCallback((time: number) => dispatch({ type: 'ADD_MARKER', time }), []);
   const undo = useCallback(() => dispatch({ type: 'UNDO' }), []);
   const redo = useCallback(() => dispatch({ type: 'REDO' }), []);
@@ -254,6 +271,7 @@ export function useEditorStore() {
     splitAtTime,
     deleteClip,
     addClipAtEnd,
+    addImportedAudioClips,
     addMarker,
     undo,
     redo,

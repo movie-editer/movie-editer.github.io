@@ -33,6 +33,8 @@ interface MobileTimelineProps {
   onTrimClip: (clipId: string, startTime: number, sourceOffset: number, duration: number) => void;
   onToggleMute: (trackId: string) => void;
   onAddClipAtEnd: (trackType: TrackType) => void;
+  onImportAudioClick: () => void;
+  onDropAudioFiles: (files: FileList) => void;
   onViewportWidthChange: (width: number) => void;
 }
 
@@ -85,6 +87,8 @@ export const MobileTimeline: React.FC<MobileTimelineProps> = ({
   onTrimClip,
   onToggleMute,
   onAddClipAtEnd,
+  onImportAudioClick,
+  onDropAudioFiles,
   onViewportWidthChange,
 }) => {
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -482,6 +486,18 @@ export const MobileTimeline: React.FC<MobileTimelineProps> = ({
       onPointerMove={handleScrubPointerMove}
       onPointerUp={handleScrubPointerUp}
       onPointerCancel={handleScrubPointerUp}
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+        }
+      }}
+      onDrop={(e) => {
+        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          onDropAudioFiles(e.dataTransfer.files);
+        }
+      }}
       className="relative flex-1 min-h-[215px] bg-[#0a0f1a] overflow-hidden touch-none select-none cursor-grab active:cursor-grabbing"
     >
       {/* Top Floating Current Time Badge (MM:SS.f) aligned to Center Playhead */}
@@ -651,6 +667,24 @@ export const MobileTimeline: React.FC<MobileTimelineProps> = ({
                     aria-label="クリップを追加"
                   >
                     <Plus className="w-4 h-4" />
+                  </button>
+                )}
+
+                {track.type === 'audio' && (
+                  <button
+                    id="btn-add-audio-clip"
+                    data-no-scrub="true"
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onImportAudioClick();
+                    }}
+                    style={{ left: `${laneEndPx + 12}px` }}
+                    className="absolute top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg bg-teal-500/20 hover:bg-teal-500 text-teal-300 hover:text-slate-950 border border-teal-500/50 flex items-center justify-center shadow transition-colors cursor-pointer"
+                    title="音源・MP4を追加"
+                    aria-label="音源・MP4を追加"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
                   </button>
                 )}
               </div>
