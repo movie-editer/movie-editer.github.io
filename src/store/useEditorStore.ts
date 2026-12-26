@@ -177,12 +177,58 @@ function editorReducer(state: HistoryState, action: Action): HistoryState {
 
     case 'ADD_IMPORTED_AUDIO_CLIPS': {
       if (action.clips.length === 0) return state;
-      const baseClips = action.replaceSamples
-        ? present.clips.filter((c) => !(c.type === 'audio' && !c.assetId))
-        : present.clips;
+
+      const AUDIO_PALETTES: Array<[string, string]> = [
+        ['#0284c7', '#38bdf8'], // sky
+        ['#0d9488', '#2dd4bf'], // teal
+        ['#059669', '#34d399'], // emerald
+        ['#d97706', '#fbbf24'], // amber
+        ['#e11d48', '#fb7185'], // rose
+      ];
+
+      const nextTracks = [...present.tracks];
+      const nextClips = [...present.clips];
+      let audioTrackCount = nextTracks.filter((t) => t.type === 'audio').length;
+
+      for (const incoming of action.clips) {
+        // Reuse an empty audio track first; otherwise stack a new audio track ABOVE existing ones
+        const emptyAudioTrack = nextTracks.find(
+          (t) => t.type === 'audio' && !nextClips.some((c) => c.trackId === t.id)
+        );
+
+        let targetTrackId: string;
+        let paletteIdx: number;
+
+        if (emptyAudioTrack) {
+          targetTrackId = emptyAudioTrack.id;
+          paletteIdx = Math.max(
+            0,
+            nextTracks.filter((t) => t.type === 'audio').findIndex((t) => t.id === emptyAudioTrack.id)
+          );
+        } else {
+          audioTrackCount += 1;
+          targetTrackId = nextId('trk_audio');
+          paletteIdx = audioTrackCount - 1;
+          nextTracks.unshift({
+            id: targetTrackId,
+            type: 'audio',
+            name: `音声 ${audioTrackCount}`,
+            muted: false,
+            volume: 1.0,
+          });
+        }
+
+        nextClips.push({
+          ...incoming,
+          trackId: targetTrackId,
+          palette: AUDIO_PALETTES[paletteIdx % AUDIO_PALETTES.length],
+        });
+      }
+
       return pushHistory(state, {
         ...present,
-        clips: [...baseClips, ...action.clips],
+        tracks: nextTracks,
+        clips: nextClips,
       });
     }
 

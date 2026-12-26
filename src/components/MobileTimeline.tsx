@@ -670,9 +670,25 @@ export const MobileTimeline: React.FC<MobileTimelineProps> = ({
                   </button>
                 )}
 
-                {track.type === 'audio' && (
+                {track.type === 'audio' && laneClips.length === 0 && (
                   <button
-                    id="btn-add-audio-clip"
+                    data-no-scrub="true"
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onImportAudioClick();
+                    }}
+                    style={{ left: '12px' }}
+                    className="absolute top-1/2 -translate-y-1/2 px-2.5 py-1 rounded-md border border-dashed border-teal-500/45 bg-teal-500/10 hover:bg-teal-500/20 text-teal-200 text-[10px] font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>ここに音源・MP4を追加（タップまたはドロップ）</span>
+                  </button>
+                )}
+
+                {track.type === 'audio' && laneClips.length > 0 && (
+                  <button
+                    id={`btn-add-audio-clip-${track.id}`}
                     data-no-scrub="true"
                     type="button"
                     onClick={(e) => {
@@ -681,7 +697,7 @@ export const MobileTimeline: React.FC<MobileTimelineProps> = ({
                     }}
                     style={{ left: `${laneEndPx + 12}px` }}
                     className="absolute top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg bg-teal-500/20 hover:bg-teal-500 text-teal-300 hover:text-slate-950 border border-teal-500/50 flex items-center justify-center shadow transition-colors cursor-pointer"
-                    title="音源・MP4を追加"
+                    title="上の音声トラックに音源・MP4を追加"
                     aria-label="音源・MP4を追加"
                   >
                     <Plus className="w-3.5 h-3.5" />
