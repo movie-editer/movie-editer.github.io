@@ -23,6 +23,8 @@ export interface TimelineClip {
   sourceDuration: number;
   /** Visual gradient palette for video/text/audio clip identity */
   palette: [string, string];
+  /** Reference ID to a real decoded Web Audio AudioBuffer (for user-imported audio/MP4) */
+  assetId?: string;
   /** Precomputed peak waveform samples (20 peaks/sec) for audio clips */
   waveform?: Float32Array;
   /** Detected silence boundary timestamps (seconds relative to source start) */

@@ -17,12 +17,13 @@ interface BottomToolbarProps {
   onSelectTab: (tab: ToolTabId) => void;
   onSplit: () => void;
   onDeleteSelected: () => void;
+  onImportAudioClick: () => void;
   onAddTrackClip: (type: 'video' | 'audio' | 'text') => void;
 }
 
 const TOOL_ITEMS: Array<{ id: ToolTabId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'edit', label: 'Edit', icon: Scissors },
-  { id: 'audio', label: 'Audio', icon: Music },
+  { id: 'audio', label: '音源追加', icon: Music },
   { id: 'text', label: 'Text', icon: Type },
   { id: 'overlay', label: 'Overlay', icon: Layers },
   { id: 'effects', label: 'Effects', icon: Sparkles },
@@ -36,6 +37,7 @@ export const BottomToolbar: React.FC<BottomToolbarProps> = ({
   onSelectTab,
   onSplit,
   onDeleteSelected,
+  onImportAudioClick,
   onAddTrackClip,
 }) => {
   return (
@@ -82,7 +84,7 @@ export const BottomToolbar: React.FC<BottomToolbarProps> = ({
               type="button"
               onClick={() => {
                 onSelectTab(item.id);
-                if (item.id === 'audio') onAddTrackClip('audio');
+                if (item.id === 'audio') onImportAudioClick();
                 if (item.id === 'text') onAddTrackClip('text');
               }}
               className={`min-w-[62px] py-1.5 px-2 rounded-lg flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer shrink-0 ${
