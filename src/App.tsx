@@ -42,7 +42,7 @@ export default function App() {
   } = useEditorStore();
 
   const [audioBuffers, setAudioBuffers] = useState<Record<string, AudioBuffer>>({});
-  const [currentTime, setCurrentTime] = useState(15.0);
+  const [currentTime, setCurrentTime] = useState(0.0);
   const [pixelsPerSecond, setPixelsPerSecond] = useState(BASE_PPS);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -172,13 +172,7 @@ export default function App() {
       if (!audioTrack) return;
 
       const hasExistingRealAudio = clips.some((c) => c.type === 'audio' && Boolean(c.assetId));
-      // On first real audio import, place at 0s and replace placeholder synthetic audio clips;
-      // on subsequent imports, append right after the last real audio clip.
-      let cursor = hasExistingRealAudio
-        ? clips
-            .filter((c) => c.trackId === audioTrack.id)
-            .reduce((maxEnd, c) => Math.max(maxEnd, c.startTime + c.duration), 0)
-        : 0;
+      const startPos = hasExistingRealAudio ? Math.max(0, currentTime) : 0;
 
       const newBuffers: Record<string, AudioBuffer> = {};
       const newClips: TimelineClip[] = [];
@@ -203,7 +197,7 @@ export default function App() {
               trackId: audioTrack.id,
               type: 'audio',
               name: file.name.replace(/\.[^/.]+$/, ''),
-              startTime: Number(cursor.toFixed(4)),
+              startTime: Number(startPos.toFixed(4)),
               duration: Number(decoded.duration.toFixed(4)),
               sourceOffset: 0,
               sourceDuration: Number(decoded.duration.toFixed(4)),
@@ -213,7 +207,6 @@ export default function App() {
               silenceBoundaries: decoded.silenceBoundaries,
             };
             newClips.push(clip);
-            cursor += decoded.duration;
           } catch (err) {
             showToast(
               err instanceof Error ? err.message : `「${file.name}」を読み込めませんでした`
@@ -226,18 +219,18 @@ export default function App() {
 
       if (newClips.length > 0) {
         setAudioBuffers((prev) => ({ ...prev, ...newBuffers }));
-        addImportedAudioClips(newClips, !hasExistingRealAudio);
+        addImportedAudioClips(newClips, false);
         setSelectedClipId(newClips[0].id);
         setCurrentTime(newClips[0].startTime);
         const note = convertedMp4 > 0 ? '（MP4から自動変換）' : '';
         showToast(
           newClips.length === 1
-            ? `「${newClips[0].name}」を読み込みました${note}`
-            : `${newClips.length}件の音源を読み込みました${note}`
+            ? `「${newClips[0].name}」を上部の音声トラックに追加しました${note}`
+            : `${newClips.length}件の音源を上部の音声トラックに追加しました${note}`
         );
       }
     },
-    [addImportedAudioClips, clips, showToast, tracks]
+    [addImportedAudioClips, clips, currentTime, showToast, tracks]
   );
 
   const handleExport = useCallback(async () => {

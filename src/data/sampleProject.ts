@@ -2,72 +2,12 @@ import type { ProjectSnapshot, TimelineClip, TimelineMarker, TimelineTrack } fro
 
 export const WAVEFORM_SAMPLES_PER_SEC = 20;
 
-/**
- * Generates realistic speech-like waveform with intentional silent gaps
- * and returns both the peak Float32Array and detected silence boundary timestamps.
- */
-function buildSyntheticSpeechWaveform(
-  durationSec: number,
-  silenceRanges: Array<[number, number]>,
-  seed: number
-): { waveform: Float32Array; silenceBoundaries: number[] } {
-  const count = Math.ceil(durationSec * WAVEFORM_SAMPLES_PER_SEC);
-  const data = new Float32Array(count);
-
-  for (let i = 0; i < count; i++) {
-    const t = i / WAVEFORM_SAMPLES_PER_SEC;
-    const inSilence = silenceRanges.some(([s, e]) => t >= s && t <= e);
-    if (inSilence) {
-      data[i] = 0.03 + 0.02 * Math.abs(Math.sin(t * 17 + seed));
-    } else {
-      const phrase = 0.55 + 0.45 * Math.sin(t * 2.7 + seed);
-      const syllable = Math.abs(Math.sin(t * 9.3 + seed * 1.7));
-      const detail = 0.25 * Math.abs(Math.cos(t * 23.1 + seed * 0.5));
-      data[i] = Math.min(0.98, Math.max(0.12, phrase * syllable + detail));
-    }
-  }
-
-  const silenceBoundaries: number[] = [];
-  for (const [s, e] of silenceRanges) {
-    if (s > 0 && s < durationSec) silenceBoundaries.push(s);
-    if (e > 0 && e < durationSec) silenceBoundaries.push(e);
-  }
-
-  return { waveform: data, silenceBoundaries };
-}
-
-function buildSyntheticBgmWaveform(durationSec: number, seed: number): Float32Array {
-  const count = Math.ceil(durationSec * WAVEFORM_SAMPLES_PER_SEC);
-  const data = new Float32Array(count);
-  for (let i = 0; i < count; i++) {
-    const t = i / WAVEFORM_SAMPLES_PER_SEC;
-    const beat = 0.45 + 0.4 * Math.pow(Math.abs(Math.sin(t * Math.PI * 2.1 + seed)), 2);
-    const shimmer = 0.15 * Math.abs(Math.sin(t * 11.4));
-    const fadeOut = t > durationSec - 3 ? Math.max(0.05, (durationSec - t) / 3) : 1;
-    data[i] = Math.min(0.95, (beat + shimmer) * fadeOut);
-  }
-  return data;
-}
-
 export function createSampleProject(): ProjectSnapshot {
   const tracks: TimelineTrack[] = [
+    { id: 'trk_audio_1', type: 'audio', name: '音声 1', muted: false, volume: 1.0 },
     { id: 'trk_video', type: 'video', name: '映像', muted: false, volume: 1.0 },
-    { id: 'trk_audio', type: 'audio', name: '音声', muted: false, volume: 1.0 },
     { id: 'trk_text', type: 'text', name: 'テロップ', muted: false, volume: 1.0 },
   ];
-
-  const mainSpeech = buildSyntheticSpeechWaveform(
-    162,
-    [
-      [18.5, 21.0],
-      [54.2, 57.5],
-      [98.0, 101.2],
-      [134.5, 137.0],
-    ],
-    1.3
-  );
-
-  const bgmWave = buildSyntheticBgmWaveform(18, 0.7);
 
   const clips: TimelineClip[] = [
     // Video track (total 181s = 3:01)
@@ -125,33 +65,6 @@ export function createSampleProject(): ProjectSnapshot {
       sourceOffset: 0,
       sourceDuration: 20,
       palette: ['#1e293b', '#3b82f6'],
-    },
-
-    // Audio track
-    {
-      id: 'clip_a1',
-      trackId: 'trk_audio',
-      type: 'audio',
-      name: 'OP_BGM_Chill.mp3',
-      startTime: 0,
-      duration: 18,
-      sourceOffset: 0,
-      sourceDuration: 18,
-      palette: ['#0284c7', '#38bdf8'],
-      waveform: bgmWave,
-    },
-    {
-      id: 'clip_a2',
-      trackId: 'trk_audio',
-      type: 'audio',
-      name: 'メイン収録トーク.wav',
-      startTime: 14,
-      duration: 162,
-      sourceOffset: 0,
-      sourceDuration: 162,
-      palette: ['#0d9488', '#2dd4bf'],
-      waveform: mainSpeech.waveform,
-      silenceBoundaries: mainSpeech.silenceBoundaries,
     },
 
     // Text overlay track

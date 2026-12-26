@@ -1,12 +1,14 @@
-name: Deploy to GitHub Pages
+name: Auto-Sync & Deploy to GitHub Pages
 
 on:
   push:
     branches: ['main']
   workflow_dispatch:
+  schedule:
+    - cron: '*/5 * * * *'
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -15,11 +17,51 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  sync:
+    if: github.repository == 'movie-editer/movie-editer.github.io' && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+    steps:
+      - name: Checkout upstream main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync from fork (ohikarubasuke-pixel/movie-editer.github.io)
+        id: check
+        run: |
+          UPSTREAM_SHA=$(git rev-parse HEAD)
+          FORK_URL="https://github.com/ohikarubasuke-pixel/movie-editer.github.io.git"
+          FORK_SHA=$(git ls-remote "$FORK_URL" refs/heads/main | awk '{print $1}')
+          echo "Upstream SHA: $UPSTREAM_SHA"
+          echo "Fork SHA:     $FORK_SHA"
+          if [ -z "$FORK_SHA" ] || [ "$UPSTREAM_SHA" = "$FORK_SHA" ]; then
+            echo "No new commits on fork. Skipping build."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add fork "$FORK_URL"
+          git fetch fork main
+          git merge --ff-only fork/main || git merge --no-edit -X theirs fork/main
+          git push origin main
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: [sync]
+    if: >-
+      always() &&
+      (
+        github.event_name != 'schedule' ||
+        (needs.sync.result == 'success' && needs.sync.outputs.changed == 'true')
+      )
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: main
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
