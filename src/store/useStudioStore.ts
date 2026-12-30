@@ -185,7 +185,18 @@ export function useStudioStore() {
           if (t.id !== trackId) return t;
           return {
             ...t,
-            clips: t.clips.map((c) => (c.id === clipId ? { ...c, ...patch } : c)),
+            clips: t.clips.map((c) => {
+              if (c.id !== clipId) return c;
+              const next = { ...c, ...patch };
+              const maxDur = Math.max(0.1, next.duration);
+              const clampedFadeOut = Math.max(0, Math.min(next.fadeOut, maxDur));
+              const clampedFadeIn = Math.max(0, Math.min(next.fadeIn, maxDur));
+              return {
+                ...next,
+                fadeIn: Number(clampedFadeIn.toFixed(2)),
+                fadeOut: Number(clampedFadeOut.toFixed(2)),
+              };
+            }),
           };
         }),
       }));

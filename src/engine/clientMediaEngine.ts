@@ -6,9 +6,86 @@ import { estimateExportBytes, formatBytes } from '../utils/format';
  * Client-side in-memory AudioBuffer store.
  * Keeps heavy binary PCM strictly on the client — never serialized into JSON or sent to AI/server.
  */
+interface ActiveClipNode {
+  trackId: string;
+  clipId: string;
+  source: AudioBufferSourceNode;
+  gain: GainNode;
+  playStartCtx: number;
+  playStartTimeline: number;
+}
+
 const localBuffers = new Map<string, AudioBuffer>();
 let audioCtx: AudioContext | null = null;
-let activeSources: AudioBufferSourceNode[] = [];
+let activeNodes: ActiveClipNode[] = [];
+
+const MIN_GAIN = 0.0001;
+
+function evaluateFadeMultiplier(clip: Clip, localTime: number): number {
+  const safeDur = Math.max(0.05, clip.duration);
+  const fadeIn = Math.max(0, Math.min(clip.fadeIn, safeDur));
+  const fadeOut = Math.max(0, Math.min(clip.fadeOut, safeDur));
+  let mult = 1;
+
+  if (fadeIn > 0 && localTime < fadeIn) {
+    mult = Math.min(mult, Math.max(MIN_GAIN, localTime / fadeIn));
+  }
+  const fadeOutStart = safeDur - fadeOut;
+  if (fadeOut > 0 && localTime > fadeOutStart) {
+    const remaining = Math.max(0, safeDur - localTime);
+    mult = Math.min(mult, Math.max(MIN_GAIN, remaining / fadeOut));
+  }
+  return mult;
+}
+
+/**
+ * Schedules smooth fade-in and fade-out linear ramps onto a GainNode.
+ * Shared between real-time AudioContext preview (including live updates) and OfflineAudioContext export.
+ */
+function scheduleGainEnvelope(
+  gainParam: AudioParam,
+  baseVolume: number,
+  clip: Clip,
+  fromLocalTime: number,
+  startCtxTime: number,
+  remainingPlayDuration: number
+): void {
+  const safeVol = Math.max(MIN_GAIN, baseVolume);
+  const safeDur = Math.max(0.05, clip.duration);
+  const fadeIn = Math.max(0, Math.min(clip.fadeIn, safeDur));
+  const fadeOut = Math.max(0, Math.min(clip.fadeOut, safeDur));
+  const clipEndCtx = startCtxTime + remainingPlayDuration;
+
+  const initialGain = Math.max(MIN_GAIN, safeVol * evaluateFadeMultiplier(clip, fromLocalTime));
+  gainParam.setValueAtTime(initialGain, startCtxTime);
+
+  // Fade-in ramp
+  if (fadeIn > 0 && fromLocalTime < fadeIn) {
+    const fadeInEndCtx = startCtxTime + Math.min(remainingPlayDuration, fadeIn - fromLocalTime);
+    const fadeOutStart = safeDur - fadeOut;
+    const targetAtFadeInEnd =
+      fadeOut > 0 && fadeIn > fadeOutStart
+        ? Math.max(MIN_GAIN, safeVol * evaluateFadeMultiplier(clip, fadeIn))
+        : safeVol;
+    gainParam.linearRampToValueAtTime(targetAtFadeInEnd, fadeInEndCtx);
+  }
+
+  // Fade-out ramp: setValueAtTime(baseVolume, fadeStart) -> linearRampToValueAtTime(0.0001, clipEnd)
+  if (fadeOut > 0) {
+    const fadeOutStartLocal = safeDur - fadeOut;
+    if (fromLocalTime < fadeOutStartLocal) {
+      const fadeOutStartCtx = startCtxTime + (fadeOutStartLocal - fromLocalTime);
+      if (fadeOutStartCtx < clipEndCtx) {
+        const gainAtFadeStart = Math.max(
+          MIN_GAIN,
+          safeVol * evaluateFadeMultiplier(clip, fadeOutStartLocal)
+        );
+        gainParam.setValueAtTime(gainAtFadeStart, fadeOutStartCtx);
+      }
+    }
+    gainParam.linearRampToValueAtTime(MIN_GAIN, clipEndCtx);
+  }
+}
 
 function getAudioContext(): AudioContext {
   if (!audioCtx) {
@@ -254,36 +331,39 @@ export async function importSampleTrackWithProgress(
 }
 
 export function stopPreviewAudio(): void {
-  for (const src of activeSources) {
+  for (const node of activeNodes) {
     try {
-      src.stop();
-      src.disconnect();
+      node.source.stop();
+      node.source.disconnect();
+      node.gain.disconnect();
     } catch {
-      // Ignore
+      // Ignore already stopped source
     }
   }
-  activeSources = [];
+  activeNodes = [];
 }
 
 /**
- * Starts real client-side playback for any imported AudioBuffers in the project.
+ * Starts real client-side playback for any imported AudioBuffers in the project,
+ * scheduling smooth fade-in and fade-out linear ramps onto each clip's GainNode.
  */
 export async function playPreviewAudio(project: Project, startTime: number): Promise<void> {
   stopPreviewAudio();
   const anySolo = project.tracks.some((t) => t.solo);
-  const playable: Array<{ buffer: AudioBuffer; clip: Clip; gainVal: number }> = [];
+  const playable: Array<{ trackId: string; buffer: AudioBuffer; clip: Clip; gainVal: number }> = [];
 
   for (const track of project.tracks) {
-    if (track.muted || (anySolo && !track.solo)) continue;
+    const isAudible = !track.muted && (!anySolo || track.solo);
     for (const clip of track.clips) {
       const bufId = clip.metadata.localBufferId;
       if (!bufId) continue;
       const buf = localBuffers.get(bufId);
       if (!buf) continue;
       playable.push({
+        trackId: track.id,
         buffer: buf,
         clip,
-        gainVal: (track.volume / 100) * (clip.volume / 100),
+        gainVal: isAudible ? (track.volume / 100) * (clip.volume / 100) : 0,
       });
     }
   }
@@ -292,14 +372,14 @@ export async function playPreviewAudio(project: Project, startTime: number): Pro
 
   const ctx = getAudioContext();
   if (ctx.state === 'suspended') await ctx.resume();
-  const now = ctx.currentTime + 0.02;
+  const playStartCtx = ctx.currentTime + 0.02;
 
-  for (const { buffer, clip, gainVal } of playable) {
+  for (const { trackId, buffer, clip, gainVal } of playable) {
     const end = clip.startTime + clip.duration;
     if (end <= startTime) continue;
 
     const skip = Math.max(0, startTime - clip.startTime);
-    const when = now + Math.max(0, clip.startTime - startTime);
+    const when = playStartCtx + Math.max(0, clip.startTime - startTime);
     const offset = clip.trimStart + skip;
     const dur = Math.min(clip.duration - skip, Math.max(0, buffer.duration - offset));
     if (dur <= 0.01) continue;
@@ -307,11 +387,56 @@ export async function playPreviewAudio(project: Project, startTime: number): Pro
     const src = ctx.createBufferSource();
     src.buffer = buffer;
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(gainVal, when);
+    scheduleGainEnvelope(gain.gain, gainVal, clip, skip, when, dur);
     src.connect(gain);
     gain.connect(ctx.destination);
     src.start(when, offset, dur);
-    activeSources.push(src);
+
+    activeNodes.push({
+      trackId,
+      clipId: clip.id,
+      source: src,
+      gain,
+      playStartCtx,
+      playStartTimeline: startTime,
+    });
+  }
+}
+
+/**
+ * Live-updates active GainNodes during playback (e.g. when Fade Out toggle/slider or volume changes)
+ * by calling cancelScheduledValues(now) and rescheduling from the exact live playback timestamp.
+ */
+export function updateLivePreviewAudio(project: Project): void {
+  if (!audioCtx || activeNodes.length === 0) return;
+  const now = audioCtx.currentTime;
+  const anySolo = project.tracks.some((t) => t.solo);
+
+  for (const node of activeNodes) {
+    const track = project.tracks.find((t) => t.id === node.trackId);
+    const clip = track?.clips.find((c) => c.id === node.clipId);
+    if (!track || !clip) {
+      node.gain.gain.cancelScheduledValues(now);
+      node.gain.gain.setValueAtTime(MIN_GAIN, now);
+      continue;
+    }
+
+    const isAudible = !track.muted && (!anySolo || track.solo);
+    const baseVolume = isAudible ? (track.volume / 100) * (clip.volume / 100) : 0;
+    const currentTimeline = node.playStartTimeline + Math.max(0, now - node.playStartCtx);
+    const clipEnd = clip.startTime + clip.duration;
+
+    node.gain.gain.cancelScheduledValues(now);
+
+    if (currentTimeline >= clipEnd) {
+      node.gain.gain.setValueAtTime(MIN_GAIN, now);
+      continue;
+    }
+
+    const skip = Math.max(0, currentTimeline - clip.startTime);
+    const when = now + Math.max(0, clip.startTime - currentTimeline);
+    const remaining = Math.max(0.01, clip.duration - skip);
+    scheduleGainEnvelope(node.gain.gain, baseVolume, clip, skip, when, remaining);
   }
 }
 
@@ -337,7 +462,7 @@ export async function runClientEncode(
     await sleep(110, signal);
   }
 
-  // Render real stereo PCM (using real imported AudioBuffers if available, else clean 2s studio mixdown)
+  // Render real stereo PCM (using real imported AudioBuffers if available, else studio chord mixdown with project fades)
   const sr = exportSettings.sampleRate;
   const anySolo = project.tracks.some((t) => t.solo);
   const realClips: Array<{ buffer: AudioBuffer; clip: Clip; gainVal: number }> = [];
@@ -357,40 +482,45 @@ export async function runClientEncode(
     }
   }
 
-  const renderDur = realClips.length > 0 ? Math.min(180, Math.max(1, project.duration)) : 2.5;
+  const renderDur = realClips.length > 0 ? Math.min(180, Math.max(1, project.duration)) : 3.5;
   const offline = new OfflineAudioContext(2, Math.ceil(renderDur * sr), sr);
 
   if (realClips.length > 0) {
     for (const { buffer, clip, gainVal } of realClips) {
+      const dur = Math.min(clip.duration, Math.max(0, buffer.duration - clip.trimStart));
+      if (dur <= 0.01) continue;
       const src = offline.createBufferSource();
       src.buffer = buffer;
       const gain = offline.createGain();
-      gain.gain.setValueAtTime(gainVal, clip.startTime);
-      if (clip.fadeIn > 0) {
-        gain.gain.setValueAtTime(0, clip.startTime);
-        gain.gain.linearRampToValueAtTime(gainVal, clip.startTime + clip.fadeIn);
-      }
-      if (clip.fadeOut > 0) {
-        const foStart = Math.max(clip.startTime, clip.startTime + clip.duration - clip.fadeOut);
-        gain.gain.setValueAtTime(gainVal, foStart);
-        gain.gain.linearRampToValueAtTime(0, clip.startTime + clip.duration);
-      }
+      scheduleGainEnvelope(gain.gain, gainVal, clip, 0, clip.startTime, dur);
       src.connect(gain);
       gain.connect(offline.destination);
-      const dur = Math.min(clip.duration, Math.max(0, buffer.duration - clip.trimStart));
-      if (dur > 0.01) src.start(clip.startTime, clip.trimStart, dur);
+      src.start(clip.startTime, clip.trimStart, dur);
     }
   } else {
-    // Generate a clean pleasant studio chord confirmation tone for sample projects
+    // Sample-only project: reflect active clips' fadeOut duration in the exported stereo preview tone
+    const maxFadeOut = project.tracks
+      .filter((t) => !t.muted && (!anySolo || t.solo))
+      .flatMap((t) => t.clips)
+      .reduce((m, c) => Math.max(m, c.fadeOut), 0);
+    const effectiveFadeOut = Math.min(renderDur - 0.3, maxFadeOut);
+    const fadeStart = Math.max(0.25, renderDur - effectiveFadeOut);
+
     const freqs = [261.63, 329.63, 392.0];
     freqs.forEach((f) => {
       const osc = offline.createOscillator();
       const gain = offline.createGain();
       osc.type = 'sine';
       osc.frequency.value = f;
-      gain.gain.setValueAtTime(0.0, 0);
-      gain.gain.linearRampToValueAtTime(0.12, 0.25);
-      gain.gain.linearRampToValueAtTime(0.0, renderDur);
+      gain.gain.setValueAtTime(MIN_GAIN, 0);
+      gain.gain.linearRampToValueAtTime(0.12, 0.2);
+      if (effectiveFadeOut > 0) {
+        gain.gain.setValueAtTime(0.12, fadeStart);
+        gain.gain.linearRampToValueAtTime(MIN_GAIN, renderDur);
+      } else {
+        gain.gain.setValueAtTime(0.12, renderDur - 0.05);
+        gain.gain.linearRampToValueAtTime(MIN_GAIN, renderDur);
+      }
       osc.connect(gain);
       gain.connect(offline.destination);
       osc.start(0);
