@@ -22,6 +22,7 @@ import {
   importSampleTrackWithProgress,
   playPreviewAudio,
   stopPreviewAudio,
+  updateLivePreviewAudio,
 } from '../engine/clientMediaEngine';
 import type {
   AiChatMessage,
@@ -204,7 +205,17 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
     }
   }, [isActive, isPlaying]);
 
-  // Playback loop + real-time Master Out level meter driven by active unmuted tracks
+  const projectRef = useRef(project);
+  projectRef.current = project;
+
+  // Live-update GainNodes (cancelScheduledValues + reschedule) when Fade Out / volume changes during playback
+  useEffect(() => {
+    if (isPlaying) {
+      updateLivePreviewAudio(project);
+    }
+  }, [isPlaying, project]);
+
+  // Playback loop + real-time Master Out level meter driven by active unmuted tracks (including fade-in/fade-out attenuation)
   useEffect(() => {
     if (!isPlaying) {
       stopPreviewAudio();
@@ -213,13 +224,14 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
       return;
     }
 
-    void playPreviewAudio(project, currentTime);
+    void playPreviewAudio(projectRef.current, currentTime);
     lastFrameRef.current = performance.now();
-    const totalDur = Math.max(1, project.duration);
 
     const tick = (now: number) => {
       const dt = (now - lastFrameRef.current) / 1000;
       lastFrameRef.current = now;
+      const liveProject = projectRef.current;
+      const totalDur = Math.max(1, liveProject.duration);
 
       setCurrentTime((prev) => {
         const next = prev + dt;
@@ -230,19 +242,30 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
           return totalDur;
         }
 
-        // Compute visual master output level from active unmuted/soloed tracks
-        const anySolo = project.tracks.some((t) => t.solo);
+        // Compute visual master output level from active unmuted/soloed tracks with fade-in/out ratio
+        const anySolo = liveProject.tracks.some((t) => t.solo);
         let energy = 0;
-        for (const tr of project.tracks) {
+        for (const tr of liveProject.tracks) {
           if (tr.muted || (anySolo && !tr.solo) || tr.volume <= 0) continue;
           for (const c of tr.clips) {
-            if (next >= c.startTime && next <= c.startTime + c.duration) {
-              const rel = (next - c.startTime) / Math.max(0.1, c.duration);
+            const clipEnd = c.startTime + c.duration;
+            if (next >= c.startTime && next <= clipEnd) {
+              const elapsed = next - c.startTime;
+              const remaining = clipEnd - next;
+              let fadeMult = 1;
+              if (c.fadeIn > 0 && elapsed < c.fadeIn) {
+                fadeMult = Math.min(fadeMult, Math.max(0, elapsed / c.fadeIn));
+              }
+              if (c.fadeOut > 0 && remaining < c.fadeOut) {
+                fadeMult = Math.min(fadeMult, Math.max(0, remaining / c.fadeOut));
+              }
+
+              const rel = elapsed / Math.max(0.1, c.duration);
               const bars = c.metadata.waveformPreview;
               const barIdx = Math.min(bars.length - 1, Math.floor(rel * bars.length));
               const samplePeak = bars[barIdx] ?? 0.5;
               const pulse = 0.78 + 0.22 * Math.sin(next * 19 + barIdx);
-              energy += samplePeak * pulse * (tr.volume / 100) * (c.volume / 100) * 0.55;
+              energy += samplePeak * pulse * fadeMult * (tr.volume / 100) * (c.volume / 100) * 0.55;
             }
           }
         }
@@ -259,7 +282,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, project]);
+  }, [isPlaying]);
 
   const selectedTrack = useMemo(
     () => (selected ? project.tracks.find((t) => t.id === selected.trackId) ?? null : null),
@@ -694,6 +717,15 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                         const isSel = selected?.clipId === clip.id;
                         const isHi = highlightedIds.has(clip.id);
 
+                        const fadeInPx =
+                          clip.fadeIn > 0
+                            ? Math.max(10, Math.min(widthPx, clip.fadeIn * PIXELS_PER_SEC))
+                            : 0;
+                        const fadeOutPx =
+                          clip.fadeOut > 0
+                            ? Math.max(12, Math.min(widthPx, clip.fadeOut * PIXELS_PER_SEC))
+                            : 0;
+
                         return (
                           <button
                             key={clip.id}
@@ -711,20 +743,87 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                               isHi ? 'ai-updated' : ''
                             }`}
                           >
-                            <div className="flex items-center justify-between gap-1 text-[9px] font-mono-tabular text-zinc-100/95">
+                            {/* Left Diagonal Fade-In Visual Overlay */}
+                            {fadeInPx > 0 && (
+                              <div
+                                data-fade-in-overlay="true"
+                                style={{ width: `${fadeInPx}px` }}
+                                className="absolute inset-y-0 left-0 pointer-events-none z-10"
+                              >
+                                <svg
+                                  className="w-full h-full"
+                                  viewBox="0 0 100 100"
+                                  preserveAspectRatio="none"
+                                >
+                                  <polygon points="0,0 100,0 0,100" fill="rgba(6, 6, 12, 0.55)" />
+                                  <line
+                                    x1="0"
+                                    y1="100"
+                                    x2="100"
+                                    y2="0"
+                                    stroke="rgba(56, 189, 248, 0.9)"
+                                    strokeWidth="2"
+                                    vectorEffect="non-scaling-stroke"
+                                  />
+                                </svg>
+                              </div>
+                            )}
+
+                            {/* Right Diagonal Fade-Out Visual Overlay */}
+                            {fadeOutPx > 0 && (
+                              <div
+                                data-fade-out-overlay="true"
+                                style={{ width: `${fadeOutPx}px` }}
+                                className="absolute inset-y-0 right-0 pointer-events-none z-10"
+                              >
+                                <svg
+                                  className="w-full h-full"
+                                  viewBox="0 0 100 100"
+                                  preserveAspectRatio="none"
+                                >
+                                  <defs>
+                                    <linearGradient
+                                      id={`fadeout-grad-${clip.id}`}
+                                      x1="0"
+                                      y1="0"
+                                      x2="1"
+                                      y2="0"
+                                    >
+                                      <stop offset="0%" stopColor="rgba(6, 6, 12, 0.15)" />
+                                      <stop offset="100%" stopColor="rgba(6, 6, 12, 0.85)" />
+                                    </linearGradient>
+                                  </defs>
+                                  <polygon
+                                    points="0,0 100,0 100,100"
+                                    fill={`url(#fadeout-grad-${clip.id})`}
+                                  />
+                                  <line
+                                    x1="0"
+                                    y1="0"
+                                    x2="100"
+                                    y2="100"
+                                    stroke="rgba(167, 139, 250, 0.95)"
+                                    strokeWidth="2.2"
+                                    vectorEffect="non-scaling-stroke"
+                                  />
+                                </svg>
+                              </div>
+                            )}
+
+                            <div className="relative z-20 flex items-center justify-between gap-1 text-[9px] font-mono-tabular text-zinc-100/95">
                               <span className="truncate">
                                 T{tIdx + 1}: {clip.startTime}s-
                                 {Number((clip.startTime + clip.duration).toFixed(1))}s
                               </span>
-                              {(clip.fadeIn > 0 || clip.fadeOut > 0) && widthPx > 82 && (
-                                <span className="px-1 rounded bg-black/40 text-[8px] text-cyan-200 shrink-0">
-                                  FADE
+                              {clip.fadeOut > 0 && widthPx > 72 && (
+                                <span className="px-1 rounded bg-violet-950/85 border border-violet-400/50 text-[8px] text-cyan-200 shrink-0">
+                                  OUT {clip.fadeOut}s
                                 </span>
                               )}
                             </div>
 
                             {/* Lightweight Waveform Preview Bars */}
-                            <div className="flex items-center gap-[3px] h-5 overflow-hidden">
+                            <div className="relative z-0 flex items-center gap-[3px] h-5 overflow-hidden">
                               {clip.metadata.waveformPreview.map((peak, i) => (
                                 <span
                                   key={i}
@@ -940,11 +1039,43 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                   />
                 </div>
 
-                {/* Fade Out */}
-                <div className="bg-[#12121a] border border-white/10 rounded-xl p-2.5 space-y-2">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-zinc-400">フェードアウト</span>
-                    <span className="font-mono-tabular font-bold text-cyan-300">
+                {/* Fade Out (Toggle Button + Clamped Duration Slider) */}
+                <div
+                  className={`rounded-xl p-2.5 space-y-2 border transition ${
+                    selectedClip.fadeOut > 0
+                      ? 'bg-violet-950/35 border-violet-500/50'
+                      : 'bg-[#12121a] border-white/10'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                    <button
+                      id="btn-toggle-fade-out"
+                      type="button"
+                      aria-pressed={selectedClip.fadeOut > 0}
+                      onClick={() => {
+                        const nextFadeOut =
+                          selectedClip.fadeOut > 0
+                            ? 0
+                            : Number(Math.min(2.0, selectedClip.duration).toFixed(1));
+                        onUpdateClip(selectedTrack.id, selectedClip.id, {
+                          fadeOut: nextFadeOut,
+                        });
+                      }}
+                      className={`min-h-[30px] px-2.5 py-1 rounded-lg text-[10px] font-bold transition cursor-pointer flex items-center gap-1 ${
+                        selectedClip.fadeOut > 0
+                          ? 'bg-gradient-to-r from-violet-600 to-cyan-500 text-white shadow shadow-violet-600/40'
+                          : 'bg-[#1b1b26] hover:bg-[#262636] text-zinc-300 border border-white/10'
+                      }`}
+                    >
+                      <span>フェードアウト</span>
+                      <span className="font-mono-tabular text-[9px] opacity-90">
+                        {selectedClip.fadeOut > 0 ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                    <span
+                      id="fade-out-value-label"
+                      className="font-mono-tabular font-bold text-cyan-300"
+                    >
                       {selectedClip.fadeOut}s
                     </span>
                   </div>
@@ -952,12 +1083,12 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                     id="slider-clip-fade-out"
                     type="range"
                     min={0}
-                    max={Math.min(10, selectedClip.duration / 2)}
+                    max={Math.min(10, selectedClip.duration)}
                     step={0.5}
                     value={selectedClip.fadeOut}
                     onChange={(e) =>
                       onUpdateClip(selectedTrack.id, selectedClip.id, {
-                        fadeOut: Number(e.target.value),
+                        fadeOut: Math.min(selectedClip.duration, Number(e.target.value)),
                       })
                     }
                     className="studio-slider w-full"
