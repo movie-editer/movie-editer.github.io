@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { computeProjectDuration, createInitialProjects } from '../data/initialProjects';
+import { pruneUnusedMediaResources } from '../engine/clientMediaEngine';
 import type { Clip, ExportSettings, Project, Track, TrackColorKey } from '../types/studio';
 
 const STORAGE_KEY = 'mpe_ai_studio_projects_v1';
@@ -21,13 +22,14 @@ function loadProjects(): Project[] {
 export function useStudioStore() {
   const [projects, setProjects] = useState<Project[]>(loadProjects);
 
-  // Sync Single Source of Truth JSON to localStorage (only lightweight metadata & settings)
+  // Sync Single Source of Truth JSON to localStorage & revoke any orphaned ObjectURLs
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(projects));
     } catch {
       // Ignore quota errors
     }
+    pruneUnusedMediaResources(projects);
   }, [projects]);
 
   const updateProject = useCallback((projectId: string, updater: (p: Project) => Project) => {

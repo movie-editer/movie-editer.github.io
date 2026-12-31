@@ -2,9 +2,13 @@ import type { ExportSettings } from '../types/studio';
 
 export function formatTimecode(sec: number, showTenths = true): string {
   const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
-  const mins = Math.floor(safe / 60);
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
   const secs = Math.floor(safe % 60);
-  const base = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  const base =
+    hours > 0
+      ? `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+      : `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   if (!showTenths) return base;
   const tenths = Math.floor((safe - Math.floor(safe)) * 10);
   return `${base}.${tenths}`;

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   ChevronLeft,
@@ -6,6 +6,7 @@ import {
   Film,
   Loader2,
   Mic,
+  Minus,
   Music,
   Pause,
   Play,
@@ -21,7 +22,9 @@ import {
   importLocalFileClientSide,
   importSampleTrackWithProgress,
   playPreviewAudio,
+  releaseClipResources,
   stopPreviewAudio,
+  syncStreamingPlayback,
   updateLivePreviewAudio,
 } from '../engine/clientMediaEngine';
 import type {
@@ -34,8 +37,11 @@ import type {
   TrackColorKey,
 } from '../types/studio';
 import { formatBytes, formatTimecode } from '../utils/format';
+import { clampPps, getAdaptiveRulerConfig } from '../utils/zoomLod';
 import { ExportModal } from './ExportModal';
 import { JsonInspectorModal } from './JsonInspectorModal';
+import { TimelineMinimapBar } from './TimelineMinimapBar';
+import { VirtualizedTrackCanvas } from './VirtualizedTrackCanvas';
 
 interface EditorScreenProps {
   project: Project;
@@ -53,47 +59,12 @@ interface EditorScreenProps {
   onReplaceProject: (nextProject: Project) => void;
 }
 
-const PIXELS_PER_SEC = 7.5;
-
-const TRACK_THEME: Record<
-  TrackColorKey,
-  { clipBg: string; clipBorder: string; waveBar: string; badgeBg: string; badgeText: string }
-> = {
-  violet: {
-    clipBg: 'bg-violet-600/30',
-    clipBorder: 'border-violet-400/70',
-    waveBar: 'bg-violet-300',
-    badgeBg: 'bg-violet-500/20 border-violet-500/40',
-    badgeText: 'text-violet-300',
-  },
-  emerald: {
-    clipBg: 'bg-emerald-600/25',
-    clipBorder: 'border-emerald-400/65',
-    waveBar: 'bg-emerald-300',
-    badgeBg: 'bg-emerald-500/20 border-emerald-500/40',
-    badgeText: 'text-emerald-300',
-  },
-  amber: {
-    clipBg: 'bg-amber-600/25',
-    clipBorder: 'border-amber-400/65',
-    waveBar: 'bg-amber-300',
-    badgeBg: 'bg-amber-500/20 border-amber-500/40',
-    badgeText: 'text-amber-300',
-  },
-  cyan: {
-    clipBg: 'bg-cyan-600/25',
-    clipBorder: 'border-cyan-400/65',
-    waveBar: 'bg-cyan-300',
-    badgeBg: 'bg-cyan-500/20 border-cyan-500/40',
-    badgeText: 'text-cyan-300',
-  },
-  rose: {
-    clipBg: 'bg-rose-600/25',
-    clipBorder: 'border-rose-400/65',
-    waveBar: 'bg-rose-300',
-    badgeBg: 'bg-rose-500/20 border-rose-500/40',
-    badgeText: 'text-rose-300',
-  },
+const TRACK_BADGE: Record<TrackColorKey, { badgeBg: string; badgeText: string }> = {
+  violet: { badgeBg: 'bg-violet-500/20 border-violet-500/40', badgeText: 'text-violet-300' },
+  emerald: { badgeBg: 'bg-emerald-500/20 border-emerald-500/40', badgeText: 'text-emerald-300' },
+  amber: { badgeBg: 'bg-amber-500/20 border-amber-500/40', badgeText: 'text-amber-300' },
+  cyan: { badgeBg: 'bg-cyan-500/20 border-cyan-500/40', badgeText: 'text-cyan-300' },
+  rose: { badgeBg: 'bg-rose-500/20 border-rose-500/40', badgeText: 'text-rose-300' },
 };
 
 const QUICK_AI_CHIPS = [
@@ -107,6 +78,22 @@ const QUICK_AI_CHIPS = [
 
 const SAMPLE_IMPORT_PRESETS = [
   {
+    name: 'ラジオ本編 (60分)',
+    fileName: 'radio_show_60min.mp3',
+    type: 'audio' as const,
+    duration: 3600,
+    format: 'MP3',
+    sizeBytes: 86_400_000,
+  },
+  {
+    name: 'チルBGM (60分)',
+    fileName: 'radio_bgm_60min.mp3',
+    type: 'audio' as const,
+    duration: 3600,
+    format: 'MP3',
+    sizeBytes: 57_600_000,
+  },
+  {
     name: 'ナレーション追加',
     fileName: 'narration_take2.wav',
     type: 'audio' as const,
@@ -115,28 +102,12 @@ const SAMPLE_IMPORT_PRESETS = [
     sizeBytes: 4_233_600,
   },
   {
-    name: 'チルBGM',
-    fileName: 'chill_beat_loop.mp3',
-    type: 'audio' as const,
-    duration: 32,
-    format: 'MP3',
-    sizeBytes: 768_000,
-  },
-  {
     name: '効果音ベル',
     fileName: 'chime_sparkle.wav',
     type: 'audio' as const,
     duration: 4,
     format: 'WAV',
     sizeBytes: 705_600,
-  },
-  {
-    name: 'シンセMIDI',
-    fileName: 'synth_arp.mid',
-    type: 'midi' as const,
-    duration: 20,
-    format: 'MIDI',
-    sizeBytes: 14_800,
   },
 ];
 
@@ -163,6 +134,13 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
     return firstTrack ? { trackId: firstTrack.id, clipId: firstTrack.clips[0].id } : null;
   });
 
+  // Virtualized viewport & zoom state (0.04 px/s for 2h overview -> 100 px/s for 1s precision)
+  const timelineViewportRef = useRef<HTMLDivElement>(null);
+  const [viewportWidth, setViewportWidth] = useState(290);
+  const [pixelsPerSecond, setPixelsPerSecond] = useState(7.5);
+  const [scrollLeft, setScrollLeft] = useState(0);
+  const [isPinching, setIsPinching] = useState(false);
+
   const [editingTitle, setEditingTitle] = useState(false);
   const [draftTitle, setDraftTitle] = useState(project.title);
   const [jsonOpen, setJsonOpen] = useState(false);
@@ -184,20 +162,71 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
 
   const rafRef = useRef<number | null>(null);
   const lastFrameRef = useRef(0);
+  const projectRef = useRef(project);
+  projectRef.current = project;
+  const currentTimeRef = useRef(currentTime);
+  currentTimeRef.current = currentTime;
+  const ppsRef = useRef(pixelsPerSecond);
+  ppsRef.current = pixelsPerSecond;
+  const scrollLeftRef = useRef(scrollLeft);
+  scrollLeftRef.current = scrollLeft;
 
-  // Reset editor transient state when switching projects
+  // Touch pinch & horizontal pan refs
+  const pinchRef = useRef<{
+    startDist: number;
+    startPps: number;
+    anchorTime: number;
+    midX: number;
+  } | null>(null);
+  const panRef = useRef<{
+    startX: number;
+    startScrollLeft: number;
+    moved: boolean;
+  } | null>(null);
+
+  const totalTimelineDuration = useMemo(
+    () => Math.max(45, project.duration + Math.max(10, project.duration * 0.05)),
+    [project.duration]
+  );
+
+  const clampScroll = useCallback(
+    (rawScroll: number, pps: number) => {
+      const maxScroll = Math.max(0, totalTimelineDuration * pps - viewportWidth * 0.65);
+      return Math.max(0, Math.min(maxScroll, rawScroll));
+    },
+    [totalTimelineDuration, viewportWidth]
+  );
+
+  // Measure timeline viewport width cleanly
+  useEffect(() => {
+    const el = timelineViewportRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.clientWidth;
+      if (w > 0) setViewportWidth(w);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Reset transient state & fit zoom nicely when switching projects
   useEffect(() => {
     setIsPlaying(false);
     stopPreviewAudio();
     setCurrentTime(0);
     setMeterLevel(0);
+    setScrollLeft(0);
     setDraftTitle(project.title);
+    const fitPps = clampPps((280 - 20) / Math.max(15, project.duration || 45));
+    setPixelsPerSecond(Math.max(fitPps, project.duration > 300 ? fitPps : 7.5));
     const first = project.tracks.find((t) => t.clips.length > 0);
     setSelected(first ? { trackId: first.id, clipId: first.clips[0].id } : null);
     setAiMessages([]);
   }, [project.id]);
 
-  // Stop playback when navigating back to project list
+  // Stop & release active streaming decks on navigation or unmount
   useEffect(() => {
     if (!isActive && isPlaying) {
       setIsPlaying(false);
@@ -205,17 +234,21 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
     }
   }, [isActive, isPlaying]);
 
-  const projectRef = useRef(project);
-  projectRef.current = project;
+  useEffect(() => {
+    return () => {
+      stopPreviewAudio();
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
 
-  // Live-update GainNodes (cancelScheduledValues + reschedule) when Fade Out / volume changes during playback
+  // Live-update streaming GainNodes when Fade Out / volume / mute / solo changes during playback
   useEffect(() => {
     if (isPlaying) {
-      updateLivePreviewAudio(project);
+      updateLivePreviewAudio(project, currentTimeRef.current);
     }
   }, [isPlaying, project]);
 
-  // Playback loop + real-time Master Out level meter driven by active unmuted tracks (including fade-in/fade-out attenuation)
+  // Master-clock playback loop + streaming audio sync + fade-attenuated Master Out meter
   useEffect(() => {
     if (!isPlaying) {
       stopPreviewAudio();
@@ -224,7 +257,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
       return;
     }
 
-    void playPreviewAudio(projectRef.current, currentTime);
+    void playPreviewAudio(projectRef.current, currentTimeRef.current);
     lastFrameRef.current = performance.now();
 
     const tick = (now: number) => {
@@ -242,7 +275,10 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
           return totalDur;
         }
 
-        // Compute visual master output level from active unmuted/soloed tracks with fade-in/out ratio
+        // Synchronize all HTML5 <audio> streaming decks & GainNodes to master clock
+        syncStreamingPlayback(liveProject, next);
+
+        // Compute visual master output level with Fade-In / Fade-Out attenuation
         const anySolo = liveProject.tracks.some((t) => t.solo);
         let energy = 0;
         for (const tr of liveProject.tracks) {
@@ -281,8 +317,115 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
       stopPreviewAudio();
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying]);
+
+  // Anchor-preserving zoom helper (keeps anchorTime pinned at anchorScreenX)
+  const applyAnchoredZoom = useCallback(
+    (nextPpsRaw: number, anchorScreenX?: number) => {
+      const nextPps = clampPps(nextPpsRaw);
+      const oldPps = ppsRef.current;
+      const anchorX =
+        anchorScreenX !== undefined
+          ? anchorScreenX
+          : Math.max(
+              0,
+              Math.min(viewportWidth, currentTimeRef.current * oldPps - scrollLeftRef.current)
+            );
+      const anchorTime = (scrollLeftRef.current + anchorX) / oldPps;
+      const nextScroll = clampScroll(anchorTime * nextPps - anchorX, nextPps);
+      setPixelsPerSecond(nextPps);
+      setScrollLeft(nextScroll);
+    },
+    [clampScroll, viewportWidth]
+  );
+
+  // Zoom presets for 1-2h radio editing: 全体 (Fit), 1分, 5秒
+  const handleZoomFit = () => {
+    const dur = Math.max(15, project.duration);
+    const fitPps = clampPps((viewportWidth - 16) / dur);
+    setPixelsPerSecond(fitPps);
+    setScrollLeft(0);
+  };
+
+  const handleZoomPresetWindow = (windowSeconds: number) => {
+    const nextPps = clampPps(viewportWidth / windowSeconds);
+    const nextScroll = clampScroll(currentTimeRef.current * nextPps - viewportWidth * 0.35, nextPps);
+    setPixelsPerSecond(nextPps);
+    setScrollLeft(nextScroll);
+  };
+
+  // Two-finger Pinch-to-Zoom & single-finger horizontal pan on timeline viewport
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2) {
+      e.preventDefault();
+      panRef.current = null;
+      setIsPinching(true);
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.max(10, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+      const rect = e.currentTarget.getBoundingClientRect();
+      const midX = (t0.clientX + t1.clientX) / 2 - rect.left;
+      const anchorTime = (scrollLeftRef.current + midX) / ppsRef.current;
+      pinchRef.current = {
+        startDist: dist,
+        startPps: ppsRef.current,
+        anchorTime,
+        midX,
+      };
+    } else if (e.touches.length === 1 && !pinchRef.current) {
+      panRef.current = {
+        startX: e.touches[0].clientX,
+        startScrollLeft: scrollLeftRef.current,
+        moved: false,
+      };
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2 && pinchRef.current) {
+      e.preventDefault();
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.max(10, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+      const ratio = dist / pinchRef.current.startDist;
+      const nextPps = clampPps(pinchRef.current.startPps * ratio);
+      const nextScroll = clampScroll(
+        pinchRef.current.anchorTime * nextPps - pinchRef.current.midX,
+        nextPps
+      );
+      setPixelsPerSecond(nextPps);
+      setScrollLeft(nextScroll);
+    } else if (e.touches.length === 1 && panRef.current && !pinchRef.current) {
+      const dx = e.touches[0].clientX - panRef.current.startX;
+      if (Math.abs(dx) > 4) panRef.current.moved = true;
+      setScrollLeft(clampScroll(panRef.current.startScrollLeft - dx, ppsRef.current));
+    }
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length < 2 && pinchRef.current) {
+      pinchRef.current = null;
+      // Delay re-enabling tap slightly to avoid accidental clip tap on finger lift
+      window.setTimeout(() => setIsPinching(false), 120);
+    }
+    if (e.touches.length === 0) {
+      panRef.current = null;
+    }
+  };
+
+  // Desktop Ctrl/Cmd+Wheel anchor zoom + horizontal wheel pan
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      const rect = e.currentTarget.getBoundingClientRect();
+      const cursorX = e.clientX - rect.left;
+      const factor = Math.exp(-e.deltaY * 0.0045);
+      applyAnchoredZoom(ppsRef.current * factor, cursorX);
+    } else if (Math.abs(e.deltaX) > 0 || e.shiftKey) {
+      const delta = Math.abs(e.deltaX) > 0 ? e.deltaX : e.deltaY;
+      setScrollLeft((prev) => clampScroll(prev + delta, ppsRef.current));
+    }
+  };
 
   const selectedTrack = useMemo(
     () => (selected ? project.tracks.find((t) => t.id === selected.trackId) ?? null : null),
@@ -345,6 +488,12 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
       const created = onAddTrackWithClip(trackName, trackType, clip);
       setSelected(created);
       triggerHighlight([created.trackId, created.clipId]);
+      // Auto-fit timeline when a long-form (>5 min) file is added so the full track is visible
+      if (clip.duration > 300) {
+        const fitPps = clampPps((viewportWidth - 16) / clip.duration);
+        setPixelsPerSecond(fitPps);
+        setScrollLeft(0);
+      }
       window.setTimeout(() => {
         setImportProgress({ phase: 'idle', percentage: 0, statusText: '' });
       }, 900);
@@ -376,6 +525,11 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
       const created = onAddTrackWithClip(trackName, trackType, clip);
       setSelected(created);
       triggerHighlight([created.trackId, created.clipId]);
+      if (clip.duration > 300) {
+        const fitPps = clampPps((viewportWidth - 16) / clip.duration);
+        setPixelsPerSecond(fitPps);
+        setScrollLeft(0);
+      }
       window.setTimeout(() => {
         setImportProgress({ phase: 'idle', percentage: 0, statusText: '' });
       }, 900);
@@ -384,9 +538,22 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
     }
   };
 
-  const timelineSeconds = Math.max(45, Math.ceil((project.duration + 10) / 10) * 10);
-  const timelineWidthPx = timelineSeconds * PIXELS_PER_SEC;
-  const rulerTicks = Array.from({ length: Math.floor(timelineSeconds / 10) + 1 }, (_, i) => i * 10);
+  // Virtualized visible window & adaptive LOD ruler ticks
+  const visibleStartTime = scrollLeft / pixelsPerSecond;
+  const visibleEndTime = (scrollLeft + viewportWidth) / pixelsPerSecond;
+  const rulerLod = getAdaptiveRulerConfig(pixelsPerSecond);
+
+  const visibleRulerTicks = useMemo(() => {
+    const first = Math.max(0, Math.floor(visibleStartTime / rulerLod.majorSec) * rulerLod.majorSec);
+    const last = visibleEndTime + rulerLod.majorSec;
+    const ticks: number[] = [];
+    for (let t = first; t <= last && ticks.length < 40; t += rulerLod.majorSec) {
+      ticks.push(Number(t.toFixed(2)));
+    }
+    return ticks;
+  }, [rulerLod.majorSec, visibleEndTime, visibleStartTime]);
+
+  const playheadScreenX = currentTime * pixelsPerSecond - scrollLeft;
   const latestAiReply = [...aiMessages].reverse().find((m) => m.role === 'assistant');
 
   return (
@@ -413,6 +580,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
           type="button"
           onClick={() => {
             setIsPlaying(false);
+            stopPreviewAudio();
             onBack();
           }}
           className="min-h-[38px] px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 active:scale-95 text-xs font-medium text-zinc-200 flex items-center gap-1 shrink-0 transition cursor-pointer"
@@ -421,7 +589,6 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
           <span>プロジェクト</span>
         </button>
 
-        {/* Editable Project Title */}
         <div className="min-w-0 flex-1 text-center">
           {editingTitle ? (
             <input
@@ -494,6 +661,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
             onClick={() => {
               setIsPlaying(false);
               setCurrentTime(0);
+              setScrollLeft(0);
             }}
             className="w-10 h-10 rounded-xl bg-white/5 hover:bg-white/10 active:scale-95 flex items-center justify-center text-zinc-300 transition cursor-pointer"
             title="先頭へ戻る"
@@ -520,8 +688,8 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
           </button>
         </div>
 
-        {/* Timecode */}
-        <div className="flex items-baseline gap-1 font-mono-tabular bg-black/45 px-3 py-1.5 rounded-lg border border-white/5">
+        {/* Timecode (supports H:MM:SS.f for 1-2h radio) */}
+        <div className="flex items-baseline gap-1 font-mono-tabular bg-black/45 px-2.5 py-1.5 rounded-lg border border-white/5">
           <span id="time-current" className="text-xs font-bold text-white">
             {formatTimecode(currentTime, true)}
           </span>
@@ -531,7 +699,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
           </span>
         </div>
 
-        {/* Live Master Level Meter */}
+        {/* Master Out Level Meter */}
         <div className="flex flex-col items-end gap-1">
           <span className="text-[9px] font-mono-tabular text-zinc-500 uppercase">Master Out</span>
           <div className="w-16 h-2.5 rounded-full bg-black/65 overflow-hidden p-[1px] border border-white/10">
@@ -544,10 +712,83 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
         </div>
       </section>
 
-      {/* Scrollable Main Area: Timeline + Clip Editor */}
+      {/* Scrollable Main Area: Minimap + Zoom Presets + Virtualized Timeline + Clip Editor */}
       <main className="flex-1 overflow-y-auto flex flex-col">
-        {/* C. Multi-Track Timeline */}
+        {/* C. Multi-Track Virtualized Timeline */}
         <section className="border-b border-white/10 bg-[#0d0d14] relative">
+          {/* Full-Project Overview Minimap (instant jump for 1-2h radio) */}
+          <TimelineMinimapBar
+            tracks={project.tracks}
+            totalDuration={Math.max(project.duration, 10)}
+            currentTime={currentTime}
+            visibleStartTime={visibleStartTime}
+            visibleEndTime={visibleEndTime}
+            onJumpToTime={(targetSec) => {
+              setCurrentTime(targetSec);
+              const nextScroll = clampScroll(
+                targetSec * pixelsPerSecond - viewportWidth * 0.35,
+                pixelsPerSecond
+              );
+              setScrollLeft(nextScroll);
+              if (isPlaying) syncStreamingPlayback(project, targetSec);
+            }}
+          />
+
+          {/* One-Tap Zoom Presets + Adaptive LOD Indicator */}
+          <div className="px-3 py-1.5 bg-[#0e0e17] border-b border-white/10 flex items-center justify-between gap-1.5 text-[10px] select-none">
+            <div className="flex items-center gap-1">
+              <button
+                id="btn-zoom-fit"
+                type="button"
+                onClick={handleZoomFit}
+                className="min-h-[28px] px-2 rounded-md bg-[#1b1b26] hover:bg-violet-600/30 border border-white/10 text-zinc-200 font-medium transition cursor-pointer"
+              >
+                全体
+              </button>
+              <button
+                id="btn-zoom-1m"
+                type="button"
+                onClick={() => handleZoomPresetWindow(60)}
+                className="min-h-[28px] px-2 rounded-md bg-[#1b1b26] hover:bg-violet-600/30 border border-white/10 text-zinc-200 font-medium transition cursor-pointer"
+              >
+                1分
+              </button>
+              <button
+                id="btn-zoom-5s"
+                type="button"
+                onClick={() => handleZoomPresetWindow(5)}
+                className="min-h-[28px] px-2 rounded-md bg-[#1b1b26] hover:bg-violet-600/30 border border-white/10 text-zinc-200 font-medium transition cursor-pointer"
+              >
+                5秒
+              </button>
+            </div>
+
+            <span id="zoom-lod-badge" className="font-mono-tabular text-cyan-300 font-semibold">
+              {rulerLod.lodLabel}
+            </span>
+
+            <div className="flex items-center gap-1">
+              <button
+                id="btn-zoom-out"
+                type="button"
+                onClick={() => applyAnchoredZoom(pixelsPerSecond / 1.8)}
+                className="w-7 h-7 rounded-md bg-[#1b1b26] hover:bg-white/10 border border-white/10 text-zinc-200 flex items-center justify-center cursor-pointer"
+                aria-label="タイムライン縮小"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <button
+                id="btn-zoom-in"
+                type="button"
+                onClick={() => applyAnchoredZoom(pixelsPerSecond * 1.8)}
+                className="w-7 h-7 rounded-md bg-[#1b1b26] hover:bg-white/10 border border-white/10 text-zinc-200 flex items-center justify-center cursor-pointer"
+                aria-label="タイムライン拡大"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
           {/* Import Progress Inline Overlay */}
           {importProgress.phase !== 'idle' && (
             <div
@@ -594,10 +835,10 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
             </div>
           )}
 
-          {/* Timeline Split Grid: Fixed Left Headers + Scrollable Right Lanes */}
+          {/* Timeline Split Grid: Fixed Left Track Headers + Virtualized Pinch-Zoomable Viewport */}
           <div className="flex">
             {/* Fixed Left Track Header Column */}
-            <div className="w-[126px] shrink-0 border-r border-white/10 bg-[#12121a] z-10">
+            <div className="w-[122px] shrink-0 border-r border-white/10 bg-[#12121a] z-10">
               <div className="h-8 px-2.5 border-b border-white/10 flex items-center justify-between">
                 <span className="text-[10px] font-mono-tabular font-semibold text-zinc-400 uppercase">
                   TRACKS
@@ -673,181 +914,77 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
               })}
             </div>
 
-            {/* Scrollable Right Timeline Area */}
-            <div className="flex-1 overflow-x-auto relative">
+            {/* Right Virtualized Pinch-Zoomable Viewport (touch-action: pan-y prevents page pinch zoom!) */}
+            <div
+              ref={timelineViewportRef}
+              id="timeline-pinch-viewport"
+              style={{ touchAction: 'pan-y' }}
+              onTouchStart={handleTouchStart}
+              onTouchMove={handleTouchMove}
+              onTouchEnd={handleTouchEnd}
+              onTouchCancel={handleTouchEnd}
+              onWheel={handleWheel}
+              className="flex-1 overflow-hidden relative select-none"
+            >
+              {/* Virtualized Adaptive Time Ruler */}
               <div
-                style={{ width: `${timelineWidthPx}px` }}
-                className="relative timeline-grid"
+                id="timeline-ruler"
+                onClick={(e) => {
+                  if (isPinching) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const sec = Math.max(0, (scrollLeft + (e.clientX - rect.left)) / pixelsPerSecond);
+                  setCurrentTime(Number(sec.toFixed(1)));
+                  if (isPlaying) syncStreamingPlayback(project, sec);
+                }}
+                className="h-8 border-b border-white/10 bg-[#0f0f17] relative cursor-pointer overflow-hidden"
               >
-                {/* Time Ruler (click to seek) */}
-                <div
-                  id="timeline-ruler"
-                  onClick={(e) => {
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const sec = Math.max(0, (e.clientX - rect.left) / PIXELS_PER_SEC);
-                    setCurrentTime(Number(sec.toFixed(1)));
-                  }}
-                  className="h-8 border-b border-white/10 bg-[#0f0f17] relative cursor-pointer"
-                >
-                  {rulerTicks.map((sec) => (
-                    <div
-                      key={sec}
-                      style={{ left: `${sec * PIXELS_PER_SEC}px` }}
-                      className="absolute top-0 bottom-0 border-l border-white/10 pl-1 flex items-center pointer-events-none"
-                    >
-                      <span className="font-mono-tabular text-[10px] text-zinc-500">{sec}s</span>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Track Clip Lanes */}
-                {project.tracks.map((track, tIdx) => {
-                  const theme = TRACK_THEME[track.color];
-                  const anySolo = project.tracks.some((t) => t.solo);
-                  const isSilenced = track.muted || (anySolo && !track.solo);
-
+                {visibleRulerTicks.map((sec) => {
+                  const x = sec * pixelsPerSecond - scrollLeft;
                   return (
                     <div
-                      key={track.id}
-                      className="h-[72px] border-b border-white/5 relative"
+                      key={sec}
+                      style={{ left: `${x}px` }}
+                      className="absolute top-0 bottom-0 border-l border-white/15 pl-1 flex items-center pointer-events-none"
                     >
-                      {track.clips.map((clip) => {
-                        const leftPx = clip.startTime * PIXELS_PER_SEC;
-                        const widthPx = Math.max(28, clip.duration * PIXELS_PER_SEC);
-                        const isSel = selected?.clipId === clip.id;
-                        const isHi = highlightedIds.has(clip.id);
-
-                        const fadeInPx =
-                          clip.fadeIn > 0
-                            ? Math.max(10, Math.min(widthPx, clip.fadeIn * PIXELS_PER_SEC))
-                            : 0;
-                        const fadeOutPx =
-                          clip.fadeOut > 0
-                            ? Math.max(12, Math.min(widthPx, clip.fadeOut * PIXELS_PER_SEC))
-                            : 0;
-
-                        return (
-                          <button
-                            key={clip.id}
-                            type="button"
-                            data-clip-id={clip.id}
-                            onClick={() => setSelected({ trackId: track.id, clipId: clip.id })}
-                            style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
-                            className={`absolute top-2 bottom-2 rounded-xl border px-2 py-1 text-left flex flex-col justify-between overflow-hidden transition cursor-pointer ${
-                              theme.clipBg
-                            } ${
-                              isSel
-                                ? 'border-white ring-2 ring-white/70 shadow-lg'
-                                : theme.clipBorder
-                            } ${isSilenced ? 'opacity-35' : 'opacity-100'} ${
-                              isHi ? 'ai-updated' : ''
-                            }`}
-                          >
-                            {/* Left Diagonal Fade-In Visual Overlay */}
-                            {fadeInPx > 0 && (
-                              <div
-                                data-fade-in-overlay="true"
-                                style={{ width: `${fadeInPx}px` }}
-                                className="absolute inset-y-0 left-0 pointer-events-none z-10"
-                              >
-                                <svg
-                                  className="w-full h-full"
-                                  viewBox="0 0 100 100"
-                                  preserveAspectRatio="none"
-                                >
-                                  <polygon points="0,0 100,0 0,100" fill="rgba(6, 6, 12, 0.55)" />
-                                  <line
-                                    x1="0"
-                                    y1="100"
-                                    x2="100"
-                                    y2="0"
-                                    stroke="rgba(56, 189, 248, 0.9)"
-                                    strokeWidth="2"
-                                    vectorEffect="non-scaling-stroke"
-                                  />
-                                </svg>
-                              </div>
-                            )}
-
-                            {/* Right Diagonal Fade-Out Visual Overlay */}
-                            {fadeOutPx > 0 && (
-                              <div
-                                data-fade-out-overlay="true"
-                                style={{ width: `${fadeOutPx}px` }}
-                                className="absolute inset-y-0 right-0 pointer-events-none z-10"
-                              >
-                                <svg
-                                  className="w-full h-full"
-                                  viewBox="0 0 100 100"
-                                  preserveAspectRatio="none"
-                                >
-                                  <defs>
-                                    <linearGradient
-                                      id={`fadeout-grad-${clip.id}`}
-                                      x1="0"
-                                      y1="0"
-                                      x2="1"
-                                      y2="0"
-                                    >
-                                      <stop offset="0%" stopColor="rgba(6, 6, 12, 0.15)" />
-                                      <stop offset="100%" stopColor="rgba(6, 6, 12, 0.85)" />
-                                    </linearGradient>
-                                  </defs>
-                                  <polygon
-                                    points="0,0 100,0 100,100"
-                                    fill={`url(#fadeout-grad-${clip.id})`}
-                                  />
-                                  <line
-                                    x1="0"
-                                    y1="0"
-                                    x2="100"
-                                    y2="100"
-                                    stroke="rgba(167, 139, 250, 0.95)"
-                                    strokeWidth="2.2"
-                                    vectorEffect="non-scaling-stroke"
-                                  />
-                                </svg>
-                              </div>
-                            )}
-
-                            <div className="relative z-20 flex items-center justify-between gap-1 text-[9px] font-mono-tabular text-zinc-100/95">
-                              <span className="truncate">
-                                T{tIdx + 1}: {clip.startTime}s-
-                                {Number((clip.startTime + clip.duration).toFixed(1))}s
-                              </span>
-                              {clip.fadeOut > 0 && widthPx > 72 && (
-                                <span className="px-1 rounded bg-violet-950/85 border border-violet-400/50 text-[8px] text-cyan-200 shrink-0">
-                                  OUT {clip.fadeOut}s
-                                </span>
-                              )}
-                            </div>
-
-                            {/* Lightweight Waveform Preview Bars */}
-                            <div className="relative z-0 flex items-center gap-[3px] h-5 overflow-hidden">
-                              {clip.metadata.waveformPreview.map((peak, i) => (
-                                <span
-                                  key={i}
-                                  style={{ height: `${Math.max(22, Math.round(peak * 100))}%` }}
-                                  className={`w-[5px] shrink-0 rounded-full ${theme.waveBar} opacity-85`}
-                                />
-                              ))}
-                            </div>
-                          </button>
-                        );
-                      })}
+                      <span className="font-mono-tabular text-[9px] text-zinc-400 whitespace-nowrap">
+                        {rulerLod.formatTick(sec)}
+                      </span>
                     </div>
                   );
                 })}
+              </div>
 
-                {/* Red Vertical Playhead Across All Tracks */}
+              {/* Viewport-Fixed Virtualized Canvas Track Lanes */}
+              {project.tracks.map((track, tIdx) => {
+                const anySolo = project.tracks.some((t) => t.solo);
+                const isSilenced = track.muted || (anySolo && !track.solo);
+                return (
+                  <VirtualizedTrackCanvas
+                    key={track.id}
+                    track={track}
+                    trackIndex={tIdx}
+                    viewportWidth={viewportWidth}
+                    scrollLeft={scrollLeft}
+                    pixelsPerSecond={pixelsPerSecond}
+                    selectedClipId={selected?.clipId ?? null}
+                    isSilenced={isSilenced}
+                    isPinching={isPinching}
+                    highlightedIds={highlightedIds}
+                    onSelectClip={(trackId, clipId) => setSelected({ trackId, clipId })}
+                  />
+                );
+              })}
+
+              {/* Red Vertical Playhead (positioned inside viewport) */}
+              {playheadScreenX >= -4 && playheadScreenX <= viewportWidth + 4 && (
                 <div
                   id="timeline-playhead"
-                  style={{ left: `${currentTime * PIXELS_PER_SEC}px` }}
+                  style={{ left: `${playheadScreenX}px` }}
                   className="absolute top-0 bottom-0 w-[2px] bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.8)] pointer-events-none z-20"
                 >
                   <div className="w-2.5 h-2.5 -ml-[4px] bg-rose-500 rounded-b-sm" />
                 </div>
-              </div>
+              )}
             </div>
           </div>
 
@@ -860,7 +997,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
               className="w-full min-h-[44px] rounded-xl border border-dashed border-white/15 hover:border-violet-400/60 hover:bg-violet-500/10 text-zinc-300 text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer"
             >
               <Plus className="w-4 h-4 text-violet-400" />
-              <span>トラックを追加（音声・BGM・効果音・ファイル読込）</span>
+              <span>トラックを追加（音声・長尺ラジオ・ファイル読込）</span>
             </button>
           </div>
         </section>
@@ -873,8 +1010,8 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                 <div className="flex items-center gap-2 min-w-0">
                   <span
                     className={`px-2 py-0.5 rounded-md border text-[10px] font-mono-tabular font-bold shrink-0 ${
-                      TRACK_THEME[selectedTrack.color].badgeBg
-                    } ${TRACK_THEME[selectedTrack.color].badgeText}`}
+                      TRACK_BADGE[selectedTrack.color].badgeBg
+                    } ${TRACK_BADGE[selectedTrack.color].badgeText}`}
                   >
                     Track {project.tracks.findIndex((t) => t.id === selectedTrack.id) + 1}
                   </span>
@@ -891,6 +1028,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                   id="btn-delete-selected-clip"
                   type="button"
                   onClick={() => {
+                    releaseClipResources(selectedClip);
                     onDeleteClip(selectedTrack.id, selectedClip.id);
                     if (selectedTrack.clips.length <= 1 && project.tracks.length > 1) {
                       onDeleteTrack(selectedTrack.id);
@@ -917,7 +1055,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                     id="slider-clip-start"
                     type="range"
                     min={0}
-                    max={60}
+                    max={Math.max(60, Math.ceil(project.duration))}
                     step={0.5}
                     value={selectedClip.startTime}
                     onChange={(e) =>
@@ -1027,19 +1165,19 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                     id="slider-clip-fade-in"
                     type="range"
                     min={0}
-                    max={Math.min(10, selectedClip.duration / 2)}
+                    max={Math.min(10, selectedClip.duration)}
                     step={0.5}
                     value={selectedClip.fadeIn}
                     onChange={(e) =>
                       onUpdateClip(selectedTrack.id, selectedClip.id, {
-                        fadeIn: Number(e.target.value),
+                        fadeIn: Math.min(selectedClip.duration, Number(e.target.value)),
                       })
                     }
                     className="studio-slider w-full"
                   />
                 </div>
 
-                {/* Fade Out (Toggle Button + Clamped Duration Slider) */}
+                {/* Fade Out (Active Toggle Button + Clamped Slider) */}
                 <div
                   className={`rounded-xl p-2.5 space-y-2 border transition ${
                     selectedClip.fadeOut > 0
@@ -1104,9 +1242,8 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
         </section>
       </main>
 
-      {/* E. Docked AI Agent Bar (Quick Chips + Natural Language Input) */}
+      {/* E. Docked AI Agent Bar */}
       <footer className="shrink-0 glass border-t border-white/10 px-3 pt-2 pb-3 space-y-2 z-20">
-        {/* Latest AI JSON Patch Summary */}
         {latestAiReply && (
           <div
             id="ai-response-banner"
@@ -1145,7 +1282,6 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
           </div>
         )}
 
-        {/* Quick Instruction Chips */}
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           {QUICK_AI_CHIPS.map((chip) => (
             <button
@@ -1159,7 +1295,6 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
           ))}
         </div>
 
-        {/* Natural Language Chat Input */}
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -1187,7 +1322,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
         </form>
       </footer>
 
-      {/* Add Track / Local File / Sample Sheet */}
+      {/* Add Track / Local File / 1-Hour Radio Sample Sheet */}
       {addSheetOpen && (
         <div
           id="add-track-sheet"
@@ -1199,7 +1334,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-white">トラック追加・ファイル読込</h3>
+              <h3 className="text-sm font-bold text-white">トラック追加（省メモリストリーミング対応）</h3>
               <button
                 type="button"
                 onClick={() => setAddSheetOpen(false)}
@@ -1216,11 +1351,11 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
               className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-gradient-to-r from-violet-600 to-cyan-500 hover:brightness-110 text-white text-xs font-bold flex items-center justify-center gap-2 shadow-md cursor-pointer"
             >
               <Upload className="w-4 h-4" />
-              <span>ローカルファイルを選択（MP3 / WAV / MP4 / MIDI）</span>
+              <span>ローカルファイルを選択（1時間超の長尺も安全読込）</span>
             </button>
 
             <div className="text-[10px] text-zinc-400 pt-1">
-              またはサンプル素材をクライアント解析で即時テスト:
+              またはサンプル素材（60分ラジオ含む）で動作テスト:
             </div>
             <div className="grid grid-cols-2 gap-2">
               {SAMPLE_IMPORT_PRESETS.map((preset) => (
@@ -1236,7 +1371,7 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
                     <span className="truncate">{preset.name}</span>
                   </div>
                   <div className="text-[10px] font-mono-tabular text-zinc-500 mt-0.5">
-                    {preset.format} • {preset.duration}s
+                    {preset.format} • {preset.duration >= 60 ? `${preset.duration / 60}分` : `${preset.duration}s`}
                   </div>
                 </button>
               ))}
@@ -1245,14 +1380,12 @@ export const EditorScreen: React.FC<EditorScreenProps> = ({
         </div>
       )}
 
-      {/* Live Single Source of Truth JSON Inspector */}
       <JsonInspectorModal
         isOpen={jsonOpen}
         project={project}
         onClose={() => setJsonOpen(false)}
       />
 
-      {/* Export & Download Progress Modal */}
       <ExportModal
         isOpen={exportOpen}
         project={project}
